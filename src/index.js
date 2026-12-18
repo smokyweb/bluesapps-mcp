@@ -327,6 +327,39 @@ function makeServer() {
     return { content: [{ type: "text", text: JSON.stringify({ status: "deploy_started", confirmationId, projectName, url: `https://${host}`, repository: `https://github.com/${repository}`, coolifyApplicationUuid: created.uuid, persistentStorage: persistentStorage ? { enabled: true, mountPath: storageMountPath, dbFile } : { enabled: false }, message: "Deployment started. Use check_deployment after Coolify reports healthy." }, null, 2) }] };
   });
 
+  server.registerTool("deploy_repository_confirmed", {
+    description: "Deploy an already-pushed GitHub repository after explicit user approval. Use this for repository-based deployments; it never accepts or requires inline file contents.",
+    inputSchema: {
+      confirmationId: z.string().uuid(),
+      projectName: z.string().min(1),
+      subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/),
+      repoName: z.string().min(1),
+      branch: z.string().default("main"),
+      persistentStorage: z.boolean(),
+      storageMountPath: z.string().default("/app/data"),
+      dbFile: z.string().default("/app/data/support.db"),
+      approvedByUser: z.literal(true)
+    }
+  }, async ({ confirmationId, projectName, subdomain, repoName, branch, persistentStorage, storageMountPath, dbFile }) => {
+    if (!COOLIFY_TOKEN || !GITHUB_TOKEN) throw new Error("GitHub and Coolify deployment secrets are not configured yet.");
+    const persistence = await getPersistenceForRepository(repoName, branch);
+    if (persistence.requiresPersistentStorage && !persistentStorage) {
+      throw new Error(`Deployment blocked: repository appears to use local database/storage (${persistence.evidence.join(", ")}). Re-request confirmation with persistentStorage enabled.`);
+    }
+    const host = `${subdomain}.${DOMAIN}`;
+    const repository = `${GITHUB_OWNER}/${slug(repoName)}`;
+    const projects = await coolify("/projects");
+    const project = projects[0];
+    if (!project?.uuid) throw new Error("No Coolify project is available for deployments");
+    const gitRepository = `https://x-access-token:${encodeURIComponent(GITHUB_TOKEN)}@github.com/${repository}`;
+    const created = await coolify("/applications/public", { method: "POST", body: JSON.stringify({ project_uuid: project.uuid, environment_name: "production", server_uuid: process.env.COOLIFY_SERVER_UUID, type: "public", name: slug(subdomain), git_repository: gitRepository, git_branch: branch, build_pack: "nixpacks", ports_exposes: "3000", instant_deploy: false }) });
+    if (!created.uuid) throw new Error(`Coolify did not return an application UUID: ${JSON.stringify(created)}`);
+    await coolify(`/applications/${created.uuid}`, { method: "PATCH", body: JSON.stringify({ domains: `https://${host}` }) });
+    if (persistentStorage) await configurePersistentStorage(created.uuid, subdomain, storageMountPath, dbFile);
+    await coolify(`/applications/${created.uuid}/start`, { method: "POST", body: "{}" });
+    return { content: [{ type: "text", text: JSON.stringify({ status: "deploy_started", confirmationId, projectName, url: `https://${host}`, repository: `https://github.com/${repository}`, coolifyApplicationUuid: created.uuid, persistentStorage: persistentStorage ? { enabled: true, mountPath: storageMountPath, dbFile } : { enabled: false }, message: "Deployment started from the existing GitHub repository. Use check_deployment after Coolify reports healthy." }, null, 2) }] };
+  });
+
   server.registerTool("check_deployment", {
     description: "Check the public URL of a deployed Bluesapps application.",
     inputSchema: { subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/) }

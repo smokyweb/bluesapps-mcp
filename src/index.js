@@ -1,0 +1,156 @@
+import crypto from "node:crypto";
+import express from "express";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+
+const PORT = Number(process.env.PORT || 3000);
+const TOKEN = process.env.MCP_BEARER_TOKEN;
+const GITHUB_ORG = process.env.GITHUB_ORG || "smokyweb";
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const COOLIFY_BASE = process.env.COOLIFY_API_BASE || "https://coolify.bluesapps.com/api/v1";
+const COOLIFY_TOKEN = process.env.COOLIFY_API_TOKEN;
+const DOMAIN = process.env.PUBLIC_BASE_DOMAIN || "bluesapps.com";
+
+if (!TOKEN) throw new Error("MCP_BEARER_TOKEN is required");
+
+const app = express();
+app.use(express.json({ limit: "25mb" }));
+
+function authorized(req) {
+  const value = req.get("authorization") || "";
+  const supplied = value.startsWith("Bearer ") ? value.slice(7) : "";
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function slug(value) {
+  return value.toLowerCase().trim().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
+}
+
+async function checkHost(host) {
+  try {
+    const response = await fetch(`https://${host}`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+    return { occupied: true, reason: `HTTPS endpoint returned ${response.status}` };
+  } catch {
+    try {
+      const response = await fetch(`http://${host}`, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+      return { occupied: true, reason: `HTTP endpoint returned ${response.status}` };
+    } catch {
+      return { occupied: false, reason: "No HTTP(S) response detected; DNS and Coolify configuration should still be checked before deployment." };
+    }
+  }
+}
+
+async function coolify(path, options = {}) {
+  if (!COOLIFY_TOKEN) throw new Error("COOLIFY_API_TOKEN is not configured");
+  const response = await fetch(`${COOLIFY_BASE}${path}`, {
+    ...options,
+    headers: { Authorization: `Bearer ${COOLIFY_TOKEN}`, "Content-Type": "application/json", ...(options.headers || {}) }
+  });
+  const text = await response.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  if (!response.ok) throw new Error(`Coolify ${response.status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+  return body;
+}
+
+async function github(path, options = {}) {
+  if (!GITHUB_TOKEN) throw new Error("GITHUB_TOKEN is not configured");
+  const response = await fetch(`https://api.github.com${path}`, {
+    ...options,
+    headers: { Authorization: `Bearer ${GITHUB_TOKEN}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json", ...(options.headers || {}) }
+  });
+  const text = await response.text();
+  let body; try { body = JSON.parse(text); } catch { body = text; }
+  if (!response.ok && response.status !== 422) throw new Error(`GitHub ${response.status}: ${typeof body === "string" ? body : JSON.stringify(body)}`);
+  return { status: response.status, body };
+}
+
+async function publishFiles(repoName, files, branch) {
+  const repo = slug(repoName);
+  await github(`/orgs/${GITHUB_ORG}/repos`, { method: "POST", body: JSON.stringify({ name: repo, private: true, description: "Prototype deployed through Bluesapps Publisher MCP" }) });
+  for (const file of files) {
+    if (!file.contentBase64) throw new Error(`Missing contentBase64 for ${file.path}`);
+    const path = file.path.replace(/^\/+/, "");
+    await github(`/repos/${GITHUB_ORG}/${repo}/contents/${path}`, { method: "PUT", body: JSON.stringify({ message: `Publish ${path}`, content: file.contentBase64, branch }) });
+  }
+  return `${GITHUB_ORG}/${repo}`;
+}
+
+function makeServer() {
+  const server = new McpServer({ name: "bluesapps-publisher", version: "0.1.0" });
+
+  server.registerTool("check_subdomain_availability", {
+    description: "Check whether a requested subdomain appears available before deployment. Claude must ask the user for the desired subdomain and run this first.",
+    inputSchema: { subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/) }
+  }, async ({ subdomain }) => {
+    const host = `${subdomain}.${DOMAIN}`;
+    const result = await checkHost(host);
+    return { content: [{ type: "text", text: JSON.stringify({ subdomain, host, ...result, next: result.occupied ? "Ask for another subdomain." : "Proceed to validation, then request deployment confirmation." }, null, 2) }] };
+  });
+
+  server.registerTool("validate_prototype", {
+    description: "Validate a prototype manifest supplied by Claude. This does not publish anything.",
+    inputSchema: {
+      projectName: z.string().min(1),
+      subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/),
+      files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().optional(), sizeBytes: z.number().nonnegative().optional() })).min(1).max(1000),
+      framework: z.string().optional(),
+      repoName: z.string().optional()
+    }
+  }, async ({ projectName, subdomain, files, framework, repoName }) => {
+    const errors = [];
+    if (!files.some((file) => /(^|\/)(index\.html|package\.json|Dockerfile)$/i.test(file.path))) errors.push("No index.html, package.json, or Dockerfile found.");
+    if (files.some((file) => file.path.includes(".."))) errors.push("Path traversal is not allowed.");
+    const proposedRepo = slug(repoName || projectName);
+    return { content: [{ type: "text", text: JSON.stringify({ valid: errors.length === 0, errors, projectName, subdomain, proposedRepo: `${GITHUB_ORG}/${proposedRepo}`, framework: framework || "unknown", fileCount: files.length, next: errors.length ? "Fix validation errors." : "Run check_subdomain_availability, then request_deployment_confirmation." }, null, 2) }] };
+  });
+
+  server.registerTool("request_deployment_confirmation", {
+    description: "Prepare a deployment plan. This never deploys; Claude must show the plan to the user and obtain explicit confirmation.",
+    inputSchema: { projectName: z.string().min(1), subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/), repoName: z.string().min(1), branch: z.string().default("main"), framework: z.string().optional() }
+  }, async ({ projectName, subdomain, repoName, branch, framework }) => {
+    const host = `${subdomain}.${DOMAIN}`;
+    const confirmationId = crypto.randomUUID();
+    return { content: [{ type: "text", text: JSON.stringify({ status: "confirmation_required", confirmationId, plan: { projectName, host, repository: `${GITHUB_ORG}/${slug(repoName)}`, branch, framework: framework || "auto-detect", actions: ["create or update GitHub repository", "configure Coolify", "deploy application", "verify HTTPS URL", "register app in the Bluesapps directory"] }, instruction: "Show this plan to the user. Only call deploy_confirmed after the user explicitly approves these exact deployment details." }, null, 2) }] };
+  });
+
+  server.registerTool("deploy_confirmed", {
+    description: "Deploy an approved prototype. Requires the confirmationId returned by request_deployment_confirmation and explicit user approval relayed by Claude.",
+    inputSchema: { confirmationId: z.string().uuid(), projectName: z.string().min(1), subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/), repoName: z.string().min(1), branch: z.string().default("main"), files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().min(1) })).min(1).max(1000), approvedByUser: z.literal(true) }
+  }, async ({ confirmationId, projectName, subdomain, repoName, branch, files }) => {
+    if (!COOLIFY_TOKEN || !GITHUB_TOKEN) throw new Error("GitHub and Coolify deployment secrets are not configured yet.");
+    const host = `${subdomain}.${DOMAIN}`;
+    const repository = await publishFiles(repoName, files, branch);
+    const projects = await coolify("/projects");
+    const project = projects[0];
+    if (!project?.uuid) throw new Error("No Coolify project is available for deployments");
+    const created = await coolify("/applications/public", { method: "POST", body: JSON.stringify({ project_uuid: project.uuid, environment_name: "production", server_uuid: process.env.COOLIFY_SERVER_UUID, type: "public", name: slug(subdomain), git_repository: `https://github.com/${repository}`, git_branch: branch, build_pack: "nixpacks", ports_exposes: "3000", instant_deploy: false }) });
+    if (!created.uuid) throw new Error(`Coolify did not return an application UUID: ${JSON.stringify(created)}`);
+    await coolify(`/applications/${created.uuid}`, { method: "PATCH", body: JSON.stringify({ fqdn: `https://${host}` }) });
+    await coolify(`/applications/${created.uuid}/deploy`, { method: "POST", body: "{}" });
+    return { content: [{ type: "text", text: JSON.stringify({ status: "deploy_started", confirmationId, projectName, url: `https://${host}`, repository: `https://github.com/${repository}`, coolifyApplicationUuid: created.uuid, message: "Deployment started. Use check_deployment after Coolify reports healthy." }, null, 2) }] };
+  });
+
+  server.registerTool("check_deployment", {
+    description: "Check the public URL of a deployed Bluesapps application.",
+    inputSchema: { subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/) }
+  }, async ({ subdomain }) => {
+    const host = `${subdomain}.${DOMAIN}`;
+    const result = await checkHost(host);
+    return { content: [{ type: "text", text: JSON.stringify({ url: `https://${host}`, ...result }, null, 2) }] };
+  });
+
+  return server;
+}
+
+app.get("/health", (_req, res) => res.json({ ok: true, service: "bluesapps-publisher" }));
+app.all("/mcp", async (req, res) => {
+  if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on("close", () => transport.close());
+  await makeServer().connect(transport);
+  await transport.handleRequest(req, res, req.body);
+});
+app.listen(PORT, () => console.log(`Bluesapps MCP listening on :${PORT}`));

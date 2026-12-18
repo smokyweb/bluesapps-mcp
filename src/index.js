@@ -160,6 +160,27 @@ async function pushFiles(repoName, files, branch = "main") {
   return `${GITHUB_OWNER}/${repo}`;
 }
 
+async function repositoryFiles(repoName, branch = "main", prefix = "") {
+  const repo = slug(repoName);
+  const result = await github(`/repos/${GITHUB_OWNER}/${repo}/contents/${prefix}${prefix ? "" : ""}?ref=${encodeURIComponent(branch)}`);
+  const entries = Array.isArray(result.body) ? result.body : [result.body];
+  const files = [];
+  for (const entry of entries) {
+    if (!entry?.path) continue;
+    if (entry.type === "dir") {
+      files.push(...await repositoryFiles(repoName, branch, entry.path));
+    } else if (entry.type === "file" && entry.content) {
+      files.push({ path: entry.path, contentBase64: entry.content.replace(/\s+/g, "") });
+    }
+    if (files.length > 1000) throw new Error("Repository contains too many files to inspect safely.");
+  }
+  return files;
+}
+
+async function getPersistenceForRepository(repoName, branch = "main") {
+  return inspectPersistence(await repositoryFiles(repoName, branch));
+}
+
 async function publishFiles(repoName, files, branch) {
   const repository = await createRepository(repoName);
   await pushFiles(repoName, files, branch);
@@ -227,8 +248,11 @@ function makeServer() {
 
   server.registerTool("inspect_persistence_requirements", {
     description: "Inspect prototype files for SQLite, local database, or other signs that persistent storage is required. This does not publish or modify anything.",
-    inputSchema: { files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().optional() })).min(1).max(1000) }
-  }, async ({ files }) => ({ content: [{ type: "text", text: JSON.stringify(inspectPersistence(files), null, 2) }] }));
+    inputSchema: { files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().optional() })).min(1).max(1000).optional(), repoName: z.string().min(1).max(100).optional(), branch: z.string().default("main") }
+  }, async ({ files, repoName, branch }) => {
+    const persistence = repoName ? await getPersistenceForRepository(repoName, branch) : inspectPersistence(files || []);
+    return { content: [{ type: "text", text: JSON.stringify({ ...persistence, source: repoName ? `github:${GITHUB_OWNER}/${slug(repoName)}@${branch}` : "inline-files" }, null, 2) }] };
+  });
 
   server.registerTool("create_github_repository", {
     description: "Create a private repository in the configured GitHub organization. This changes GitHub state and requires Claude to obtain explicit user approval first.",
@@ -262,20 +286,23 @@ function makeServer() {
       persistentStorage: z.boolean().default(false), storageMountPath: z.string().default("/app/data"), dbFile: z.string().default("/app/data/support.db")
     }
   }, async ({ projectName, subdomain, repoName, branch, framework, persistentStorage, storageMountPath, dbFile }) => {
+    const detected = await getPersistenceForRepository(repoName, branch);
+    const needsStorage = detected.requiresPersistentStorage;
+    if (needsStorage) persistentStorage = true;
     const host = `${subdomain}.${DOMAIN}`;
     const confirmationId = crypto.randomUUID();
-    return { content: [{ type: "text", text: JSON.stringify({ status: "confirmation_required", confirmationId, plan: { projectName, host, repository: `${GITHUB_OWNER}/${slug(repoName)}`, branch, framework: framework || "auto-detect", persistentStorage: persistentStorage ? { enabled: true, mountPath: storageMountPath, dbFile } : { enabled: false }, actions: ["create or update GitHub repository", ...(persistentStorage ? ["create Coolify persistent volume", "set DB_FILE environment variable"] : []), "configure Coolify", "deploy application", "verify HTTPS URL", "register app in the Bluesapps directory"] }, instruction: "Show this plan to the user. Only call deploy_confirmed after the user explicitly approves these exact deployment details." }, null, 2) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ status: "confirmation_required", confirmationId, persistenceEvidence: detected.evidence, plan: { projectName, host, repository: `${GITHUB_OWNER}/${slug(repoName)}`, branch, framework: framework || "auto-detect", persistentStorage: persistentStorage ? { enabled: true, mountPath: storageMountPath, dbFile } : { enabled: false }, actions: ["use existing GitHub repository", ...(persistentStorage ? ["create Coolify persistent volume", "set DB_FILE environment variable"] : []), "configure Coolify", "deploy application", "verify HTTPS URL", "register app in the Bluesapps directory"] }, instruction: "Show this plan to the user. Persistent storage was enabled automatically when repository inspection detected local database usage. Only call deploy_confirmed after the user explicitly approves these exact deployment details." }, null, 2) }] };
   });
 
   server.registerTool("deploy_confirmed", {
     description: "Deploy an approved prototype. Requires the confirmationId returned by request_deployment_confirmation and explicit user approval relayed by Claude.",
-    inputSchema: { confirmationId: z.string().uuid(), projectName: z.string().min(1), subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/), repoName: z.string().min(1), branch: z.string().default("main"), files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().min(1) })).min(1).max(1000), persistentStorage: z.boolean().default(false), storageMountPath: z.string().default("/app/data"), dbFile: z.string().default("/app/data/support.db"), approvedByUser: z.literal(true) }
+    inputSchema: { confirmationId: z.string().uuid(), projectName: z.string().min(1), subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/), repoName: z.string().min(1), branch: z.string().default("main"), files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().min(1) })).min(1).max(1000).optional(), persistentStorage: z.boolean().default(false), storageMountPath: z.string().default("/app/data"), dbFile: z.string().default("/app/data/support.db"), approvedByUser: z.literal(true) }
   }, async ({ confirmationId, projectName, subdomain, repoName, branch, files, persistentStorage, storageMountPath, dbFile }) => {
     if (!COOLIFY_TOKEN || !GITHUB_TOKEN) throw new Error("GitHub and Coolify deployment secrets are not configured yet.");
-    const persistence = inspectPersistence(files);
-    if (persistence.requiresPersistentStorage && !persistentStorage) throw new Error(`Deployment blocked: prototype appears to use local database/storage (${persistence.evidence.join(", ")}). Re-request confirmation with persistentStorage=true.`);
+    const persistence = files?.length ? inspectPersistence(files) : await getPersistenceForRepository(repoName, branch);
+    if (persistence.requiresPersistentStorage && !persistentStorage) throw new Error(`Deployment blocked: repository appears to use local database/storage (${persistence.evidence.join(", ")}). Re-request confirmation; persistent storage must be enabled.`);
     const host = `${subdomain}.${DOMAIN}`;
-    const repository = await publishFiles(repoName, files, branch);
+    const repository = files?.length ? await publishFiles(repoName, files, branch) : `${GITHUB_OWNER}/${slug(repoName)}`;
     const projects = await coolify("/projects");
     const project = projects[0];
     if (!project?.uuid) throw new Error("No Coolify project is available for deployments");

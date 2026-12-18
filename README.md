@@ -10,8 +10,9 @@ Repository workflow:
 
 Persistence safety:
 
-- `validate_prototype` and `inspect_persistence_requirements` identify SQLite/local database usage.
-- SQLite-style deployments are blocked unless `persistentStorage: true` is included in the approved plan and deployment call.
+- `validate_prototype` and `inspect_persistence_requirements` identify SQLite/local database usage, including by reading an existing GitHub repository when Claude has already pushed the files.
+- Repository-based deployment does not require resending files as inline base64. The connector can deploy an existing repository and inspect it for persistence requirements.
+- SQLite-style deployments automatically get `persistentStorage: true` in the confirmation plan and are blocked unless that setting is preserved in the approved deployment call.
 - Persistent storage is created in Coolify at `/app/data` by default, and `DB_FILE` is set to `/app/data/support.db`.
 
 The production connector must receive `MCP_BEARER_TOKEN`, `COOLIFY_API_TOKEN`, and GitHub/Coolify credentials through the hosting platform's secret environment variables. Secrets are never committed to this repository.

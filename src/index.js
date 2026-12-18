@@ -175,7 +175,13 @@ async function repositoryFiles(repoName, branch = "main", prefix = "") {
       if (entry.content) {
         files.push({ path: entry.path, contentBase64: entry.content.replace(/\s+/g, "") });
       } else {
-        files.push(...await repositoryFiles(repoName, branch, entry.path));
+        const fileResult = await github(`/repos/${GITHUB_OWNER}/${repo}/contents/${entry.path}?ref=${encodeURIComponent(branch)}`);
+        const content = fileResult.body?.content;
+        if (typeof content === "string") {
+          files.push({ path: entry.path, contentBase64: content.replace(/\s+/g, "") });
+        } else {
+          throw new Error(`GitHub did not return content for repository file ${entry.path}`);
+        }
       }
     }
     if (files.length > 1000) throw new Error("Repository contains too many files to inspect safely.");

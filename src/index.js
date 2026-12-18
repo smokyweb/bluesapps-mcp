@@ -169,8 +169,14 @@ async function repositoryFiles(repoName, branch = "main", prefix = "") {
     if (!entry?.path) continue;
     if (entry.type === "dir") {
       files.push(...await repositoryFiles(repoName, branch, entry.path));
-    } else if (entry.type === "file" && entry.content) {
-      files.push({ path: entry.path, contentBase64: entry.content.replace(/\s+/g, "") });
+    } else if (entry.type === "file") {
+      // Directory listings usually omit file content. Fetch the file resource
+      // so repository-based validation cannot silently miss database usage.
+      if (entry.content) {
+        files.push({ path: entry.path, contentBase64: entry.content.replace(/\s+/g, "") });
+      } else {
+        files.push(...await repositoryFiles(repoName, branch, entry.path));
+      }
     }
     if (files.length > 1000) throw new Error("Repository contains too many files to inspect safely.");
   }

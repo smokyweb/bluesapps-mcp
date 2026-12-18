@@ -2,6 +2,8 @@
 
 Remote Streamable HTTP MCP connector for Claude.ai. It validates prototypes, checks requested subdomain availability, can create private GitHub repositories and push prototype files, prepares a deployment plan, and requires explicit user confirmation before deployment.
 
+If Claude.ai retains an older tool list for `/mcp`, reconnect it using the cache-busting endpoint `https://bluesapps-mcp.bluesapps.com/mcp-v2`.
+
 Repository workflow:
 
 1. Call `create_github_repository` with `approvedByUser: true`.

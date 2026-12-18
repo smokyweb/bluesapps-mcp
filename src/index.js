@@ -229,7 +229,7 @@ async function configurePersistentStorage(applicationUuid, subdomain, mountPath,
 }
 
 function makeServer() {
-  const server = new McpServer({ name: "bluesapps-publisher", version: "0.1.0" });
+  const server = new McpServer({ name: "bluesapps-publisher", version: "0.2.0" });
 
   server.registerTool("check_subdomain_availability", {
     description: "Check whether a requested subdomain is already configured on a Coolify application. This queries Coolify directly and does not infer availability from HTTP redirects. Claude must ask the user for the desired subdomain and run this first.",
@@ -372,12 +372,17 @@ function makeServer() {
   return server;
 }
 
-app.get("/health", (_req, res) => res.json({ ok: true, service: "bluesapps-publisher" }));
-app.all("/mcp", async (req, res) => {
+app.get("/health", (_req, res) => res.json({ ok: true, service: "bluesapps-publisher", mcpVersion: "0.2.0" }));
+
+// Keep /mcp for existing clients. The versioned alias gives Claude.ai a
+// cache-busting URL when it has retained an older tools/list response.
+async function handleMcp(req, res) {
   if (!authorized(req)) return res.status(401).json({ error: "Unauthorized" });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on("close", () => transport.close());
   await makeServer().connect(transport);
   await transport.handleRequest(req, res, req.body);
-});
+}
+app.all("/mcp", handleMcp);
+app.all("/mcp-v2", handleMcp);
 app.listen(PORT, () => console.log(`Bluesapps MCP listening on :${PORT}`));

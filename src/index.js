@@ -6,7 +6,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 
 const PORT = Number(process.env.PORT || 3000);
 const TOKEN = process.env.MCP_BEARER_TOKEN;
-const GITHUB_ORG = process.env.GITHUB_ORG || "smokyweb";
+const GITHUB_OWNER = process.env.GITHUB_OWNER || process.env.GITHUB_ORG || "smokyweb";
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const COOLIFY_BASE = process.env.COOLIFY_API_BASE || "https://coolify.bluesapps.com/api/v1";
 const COOLIFY_TOKEN = process.env.COOLIFY_API_TOKEN;
@@ -67,16 +67,26 @@ async function github(path, options = {}) {
   return { status: response.status, body };
 }
 
+async function githubOwner() {
+  const result = await github("/user");
+  const login = result.body?.login;
+  if (!login) throw new Error("GitHub token did not identify an authenticated user");
+  return login;
+}
+
 async function createRepository(repoName, description = "Prototype deployed through Bluesapps Publisher MCP") {
   const repo = slug(repoName);
-  const result = await github(`/orgs/${GITHUB_ORG}/repos`, {
+  const authenticatedUser = await githubOwner();
+  const owner = GITHUB_OWNER;
+  const endpoint = owner.toLowerCase() === authenticatedUser.toLowerCase() ? "/user/repos" : `/orgs/${owner}/repos`;
+  const result = await github(endpoint, {
     method: "POST",
     body: JSON.stringify({ name: repo, private: true, description })
   });
   if (result.status !== 201 && result.status !== 422) {
-    throw new Error(`GitHub did not create repository ${GITHUB_ORG}/${repo}`);
+    throw new Error(`GitHub did not create repository ${owner}/${repo}`);
   }
-  return `${GITHUB_ORG}/${repo}`;
+  return `${owner}/${repo}`;
 }
 
 async function pushFiles(repoName, files, branch = "main") {
@@ -87,9 +97,9 @@ async function pushFiles(repoName, files, branch = "main") {
     if (!path || path.includes("..")) throw new Error(`Invalid file path: ${file.path}`);
     const payload = { message: `Publish ${path}`, content: file.contentBase64 };
     if (branch) payload.branch = branch;
-    await github(`/repos/${GITHUB_ORG}/${repo}/contents/${path}`, { method: "PUT", body: JSON.stringify(payload) });
+    await github(`/repos/${GITHUB_OWNER}/${repo}/contents/${path}`, { method: "PUT", body: JSON.stringify(payload) });
   }
-  return `${GITHUB_ORG}/${repo}`;
+  return `${GITHUB_OWNER}/${repo}`;
 }
 
 async function publishFiles(repoName, files, branch) {
@@ -124,7 +134,7 @@ function makeServer() {
     if (!files.some((file) => /(^|\/)(index\.html|package\.json|Dockerfile)$/i.test(file.path))) errors.push("No index.html, package.json, or Dockerfile found.");
     if (files.some((file) => file.path.includes(".."))) errors.push("Path traversal is not allowed.");
     const proposedRepo = slug(repoName || projectName);
-    return { content: [{ type: "text", text: JSON.stringify({ valid: errors.length === 0, errors, projectName, subdomain, proposedRepo: `${GITHUB_ORG}/${proposedRepo}`, framework: framework || "unknown", fileCount: files.length, next: errors.length ? "Fix validation errors." : "Run check_subdomain_availability, then request_deployment_confirmation." }, null, 2) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ valid: errors.length === 0, errors, projectName, subdomain, proposedRepo: `${GITHUB_OWNER}/${proposedRepo}`, framework: framework || "unknown", fileCount: files.length, next: errors.length ? "Fix validation errors." : "Run check_subdomain_availability, then request_deployment_confirmation." }, null, 2) }] };
   });
 
   server.registerTool("create_github_repository", {
@@ -158,7 +168,7 @@ function makeServer() {
   }, async ({ projectName, subdomain, repoName, branch, framework }) => {
     const host = `${subdomain}.${DOMAIN}`;
     const confirmationId = crypto.randomUUID();
-    return { content: [{ type: "text", text: JSON.stringify({ status: "confirmation_required", confirmationId, plan: { projectName, host, repository: `${GITHUB_ORG}/${slug(repoName)}`, branch, framework: framework || "auto-detect", actions: ["create or update GitHub repository", "configure Coolify", "deploy application", "verify HTTPS URL", "register app in the Bluesapps directory"] }, instruction: "Show this plan to the user. Only call deploy_confirmed after the user explicitly approves these exact deployment details." }, null, 2) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ status: "confirmation_required", confirmationId, plan: { projectName, host, repository: `${GITHUB_OWNER}/${slug(repoName)}`, branch, framework: framework || "auto-detect", actions: ["create or update GitHub repository", "configure Coolify", "deploy application", "verify HTTPS URL", "register app in the Bluesapps directory"] }, instruction: "Show this plan to the user. Only call deploy_confirmed after the user explicitly approves these exact deployment details." }, null, 2) }] };
   });
 
   server.registerTool("deploy_confirmed", {

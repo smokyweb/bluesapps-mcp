@@ -67,15 +67,35 @@ async function github(path, options = {}) {
   return { status: response.status, body };
 }
 
-async function publishFiles(repoName, files, branch) {
+async function createRepository(repoName, description = "Prototype deployed through Bluesapps Publisher MCP") {
   const repo = slug(repoName);
-  await github(`/orgs/${GITHUB_ORG}/repos`, { method: "POST", body: JSON.stringify({ name: repo, private: true, description: "Prototype deployed through Bluesapps Publisher MCP" }) });
+  const result = await github(`/orgs/${GITHUB_ORG}/repos`, {
+    method: "POST",
+    body: JSON.stringify({ name: repo, private: true, description })
+  });
+  if (result.status !== 201 && result.status !== 422) {
+    throw new Error(`GitHub did not create repository ${GITHUB_ORG}/${repo}`);
+  }
+  return `${GITHUB_ORG}/${repo}`;
+}
+
+async function pushFiles(repoName, files, branch = "main") {
+  const repo = slug(repoName);
   for (const file of files) {
     if (!file.contentBase64) throw new Error(`Missing contentBase64 for ${file.path}`);
     const path = file.path.replace(/^\/+/, "");
-    await github(`/repos/${GITHUB_ORG}/${repo}/contents/${path}`, { method: "PUT", body: JSON.stringify({ message: `Publish ${path}`, content: file.contentBase64, branch }) });
+    if (!path || path.includes("..")) throw new Error(`Invalid file path: ${file.path}`);
+    const payload = { message: `Publish ${path}`, content: file.contentBase64 };
+    if (branch) payload.branch = branch;
+    await github(`/repos/${GITHUB_ORG}/${repo}/contents/${path}`, { method: "PUT", body: JSON.stringify(payload) });
   }
   return `${GITHUB_ORG}/${repo}`;
+}
+
+async function publishFiles(repoName, files, branch) {
+  const repository = await createRepository(repoName);
+  await pushFiles(repoName, files, branch);
+  return repository;
 }
 
 function makeServer() {
@@ -105,6 +125,31 @@ function makeServer() {
     if (files.some((file) => file.path.includes(".."))) errors.push("Path traversal is not allowed.");
     const proposedRepo = slug(repoName || projectName);
     return { content: [{ type: "text", text: JSON.stringify({ valid: errors.length === 0, errors, projectName, subdomain, proposedRepo: `${GITHUB_ORG}/${proposedRepo}`, framework: framework || "unknown", fileCount: files.length, next: errors.length ? "Fix validation errors." : "Run check_subdomain_availability, then request_deployment_confirmation." }, null, 2) }] };
+  });
+
+  server.registerTool("create_github_repository", {
+    description: "Create a private repository in the configured GitHub organization. This changes GitHub state and requires Claude to obtain explicit user approval first.",
+    inputSchema: {
+      repoName: z.string().min(1).max(100),
+      description: z.string().max(200).optional(),
+      approvedByUser: z.literal(true)
+    }
+  }, async ({ repoName, description }) => {
+    const repository = await createRepository(repoName, description);
+    return { content: [{ type: "text", text: JSON.stringify({ status: "repository_ready", repository: `https://github.com/${repository}`, private: true, next: "Push the prototype files with push_files_to_repository, or include them in the deployment confirmation workflow." }, null, 2) }] };
+  });
+
+  server.registerTool("push_files_to_repository", {
+    description: "Push prototype files to an existing GitHub repository. This changes repository contents and requires explicit user approval.",
+    inputSchema: {
+      repoName: z.string().min(1).max(100),
+      branch: z.string().min(1).max(100).default("main"),
+      files: z.array(z.object({ path: z.string().min(1), contentBase64: z.string().min(1) })).min(1).max(1000),
+      approvedByUser: z.literal(true)
+    }
+  }, async ({ repoName, branch, files }) => {
+    const repository = await pushFiles(repoName, files, branch);
+    return { content: [{ type: "text", text: JSON.stringify({ status: "files_pushed", repository: `https://github.com/${repository}`, branch, fileCount: files.length }, null, 2) }] };
   });
 
   server.registerTool("request_deployment_confirmation", {

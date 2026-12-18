@@ -43,6 +43,64 @@ async function checkHost(host) {
   }
 }
 
+function hostnameFromConfiguredDomain(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const candidate = value.trim();
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(candidate) ? candidate : `https://${candidate}`);
+    return url.hostname.toLowerCase().replace(/^\*\./, "");
+  } catch {
+    return candidate.toLowerCase().replace(/^[a-z][a-z\d+.-]*:\/\//i, "").split("/")[0].split(":")[0].replace(/^\*\./, "");
+  }
+}
+
+function configuredDomainValues(value) {
+  if (Array.isArray(value)) return value.flatMap(configuredDomainValues);
+  if (typeof value !== "string") return [];
+  return value.split(/[\n,]+/).map((item) => item.trim()).filter(Boolean);
+}
+
+async function checkCoolifyDomain(host) {
+  const applications = await coolify("/applications");
+  const requestedHost = host.toLowerCase();
+  const configured = [];
+
+  for (const application of Array.isArray(applications) ? applications : []) {
+    const values = [
+      ...configuredDomainValues(application.fqdn),
+      ...configuredDomainValues(application.domains),
+      ...configuredDomainValues(application.domain)
+    ];
+    for (const value of values) {
+      const configuredHost = hostnameFromConfiguredDomain(value);
+      if (!configuredHost) continue;
+      configured.push({
+        host: configuredHost,
+        applicationUuid: application.uuid,
+        applicationName: application.name || null,
+        status: application.status || null
+      });
+    }
+  }
+
+  const match = configured.find((entry) => entry.host === requestedHost);
+  if (match) {
+    return {
+      occupied: true,
+      source: "coolify",
+      reason: "Hostname is configured on a Coolify application.",
+      configuredApplication: match
+    };
+  }
+
+  return {
+    occupied: false,
+    source: "coolify",
+    reason: "Hostname is not present in Coolify's configured application domains.",
+    configuredDomainCount: configured.length
+  };
+}
+
 async function coolify(path, options = {}) {
   if (!COOLIFY_TOKEN) throw new Error("COOLIFY_API_TOKEN is not configured");
   const response = await fetch(`${COOLIFY_BASE}${path}`, {
@@ -112,11 +170,11 @@ function makeServer() {
   const server = new McpServer({ name: "bluesapps-publisher", version: "0.1.0" });
 
   server.registerTool("check_subdomain_availability", {
-    description: "Check whether a requested subdomain appears available before deployment. Claude must ask the user for the desired subdomain and run this first.",
+    description: "Check whether a requested subdomain is already configured on a Coolify application. This queries Coolify directly and does not infer availability from HTTP redirects. Claude must ask the user for the desired subdomain and run this first.",
     inputSchema: { subdomain: z.string().min(1).max(63).regex(/^[a-z0-9-]+$/) }
   }, async ({ subdomain }) => {
     const host = `${subdomain}.${DOMAIN}`;
-    const result = await checkHost(host);
+    const result = await checkCoolifyDomain(host);
     return { content: [{ type: "text", text: JSON.stringify({ subdomain, host, ...result, next: result.occupied ? "Ask for another subdomain." : "Proceed to validation, then request deployment confirmation." }, null, 2) }] };
   });
 

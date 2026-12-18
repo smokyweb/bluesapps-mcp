@@ -128,8 +128,8 @@ function makeServer() {
     if (!project?.uuid) throw new Error("No Coolify project is available for deployments");
     const created = await coolify("/applications/public", { method: "POST", body: JSON.stringify({ project_uuid: project.uuid, environment_name: "production", server_uuid: process.env.COOLIFY_SERVER_UUID, type: "public", name: slug(subdomain), git_repository: `https://github.com/${repository}`, git_branch: branch, build_pack: "nixpacks", ports_exposes: "3000", instant_deploy: false }) });
     if (!created.uuid) throw new Error(`Coolify did not return an application UUID: ${JSON.stringify(created)}`);
-    await coolify(`/applications/${created.uuid}`, { method: "PATCH", body: JSON.stringify({ fqdn: `https://${host}` }) });
-    await coolify(`/applications/${created.uuid}/deploy`, { method: "POST", body: "{}" });
+    await coolify(`/applications/${created.uuid}`, { method: "PATCH", body: JSON.stringify({ domains: `https://${host}` }) });
+    await coolify(`/applications/${created.uuid}/start`, { method: "POST", body: "{}" });
     return { content: [{ type: "text", text: JSON.stringify({ status: "deploy_started", confirmationId, projectName, url: `https://${host}`, repository: `https://github.com/${repository}`, coolifyApplicationUuid: created.uuid, message: "Deployment started. Use check_deployment after Coolify reports healthy." }, null, 2) }] };
   });
 
